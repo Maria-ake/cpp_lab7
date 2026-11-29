@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <new>
@@ -8,46 +11,101 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <vector>
 
 template <typename T, std::size_t BlockSize = 100>
 class PoolAllocator
 {
     struct Pool
     {
-        std::size_t slotSize;
-        std::vector<char*> chunks;
-        std::vector<void*> freeSlots;
+        std::size_t alignment;
+        std::size_t slot_size;
+        std::size_t header_size;
+        void* chunks_head = nullptr;
+        void** free_list_head = nullptr;
 
-        explicit Pool(std::size_t sz) : slotSize(sz) {}
+        Pool(std::size_t elem_size, std::size_t elem_align)
+        {
+            // Выравнивание должно быть степенью двойки и не меньше alignof(void*)
+            alignment = std::max(elem_align, alignof(void*));
+            assert((alignment & (alignment - 1)) == 0);
+
+            // Размер ячейки не может быть меньше sizeof(void*) и должен быть кратен alignment
+            std::size_t raw_size = std::max(elem_size, sizeof(void*));
+            slot_size = (raw_size + alignment - 1) & ~(alignment - 1);
+            assert(slot_size >= sizeof(void*));
+            assert(slot_size % alignment == 0);
+
+            // Заголовок чанка хранит указатель на предыдущий чанк и выровнен по alignment
+            header_size = (sizeof(void*) + alignment - 1) & ~(alignment - 1);
+        }
 
         ~Pool()
         {
-            for (char* c : chunks)
+            void* curr = chunks_head;
+            while (curr != nullptr)
             {
-                ::operator delete(c);
+                void* next = *static_cast<void**>(curr);
+                ::operator delete(curr, std::align_val_t{alignment});
+                curr = next;
             }
+            chunks_head = nullptr;
+            free_list_head = nullptr;
         }
 
-        void* allocate()
+        void allocate_chunk()
         {
-            if (freeSlots.empty())
+            std::size_t total_bytes = header_size + BlockSize * slot_size;
+            void* chunk = ::operator new(total_bytes, std::align_val_t{alignment});
+
+            // Привязываем новый чанк к списку чанков для последующего освобождения
+            *static_cast<void**>(chunk) = chunks_head;
+            chunks_head = chunk;
+
+            // Нарезаем область после заголовка в интрузивный список свободных ячеек
+            std::uintptr_t start_addr = reinterpret_cast<std::uintptr_t>(chunk) + header_size;
+            std::uintptr_t end_addr = start_addr + BlockSize * slot_size;
+
+            for (std::size_t i = 0; i < BlockSize; ++i)
             {
-                char* chunk = static_cast<char*>(::operator new(BlockSize * slotSize));
-                chunks.push_back(chunk);
-                for (std::size_t i = 0; i < BlockSize; ++i)
+                std::uintptr_t curr_addr = start_addr + i * slot_size;
+                std::uintptr_t next_addr = curr_addr + slot_size;
+                void** curr_slot = reinterpret_cast<void**>(curr_addr);
+
+                if (next_addr >= end_addr)
                 {
-                    freeSlots.push_back(chunk + i * slotSize);
+                    *curr_slot = reinterpret_cast<void*>(free_list_head);
+                }
+                else
+                {
+                    *curr_slot = reinterpret_cast<void*>(next_addr);
                 }
             }
-            void* p = freeSlots.back();
-            freeSlots.pop_back();
-            return p;
+
+            free_list_head = reinterpret_cast<void**>(start_addr);
         }
 
-        void deallocate(void* p) noexcept
+        void* get_element()
         {
-            freeSlots.push_back(p);
+            if (free_list_head == nullptr)
+            {
+                allocate_chunk();
+            }
+
+            void* block = reinterpret_cast<void*>(free_list_head);
+            free_list_head = static_cast<void**>(*free_list_head);
+            return block;
+        }
+
+        void free_element(void* block) noexcept
+        {
+            if (block == nullptr)
+            {
+                return;
+            }
+
+            void** returned_slot = reinterpret_cast<void**>(block);
+            *returned_slot = reinterpret_cast<void*>(free_list_head);
+            free_list_head = returned_slot;
         }
     };
 
@@ -62,11 +120,13 @@ public:
     using propagate_on_container_move_assignment = std::true_type;
     using propagate_on_container_swap = std::true_type;
 
-    PoolAllocator() : pool_(std::make_shared<Pool>(sizeof(T))) {}
+    PoolAllocator()
+        : pool_(std::make_shared<Pool>(sizeof(T), alignof(T)))
+    {}
 
     template <typename U>
     PoolAllocator(const PoolAllocator<U, BlockSize>&)
-        : pool_(std::make_shared<Pool>(sizeof(T)))
+        : pool_(std::make_shared<Pool>(sizeof(T), alignof(T)))
     {}
 
     PoolAllocator(const PoolAllocator&) noexcept = default;
@@ -80,21 +140,33 @@ public:
 
     [[nodiscard]] T* allocate(std::size_t n)
     {
-        if (n == 0) return nullptr;
-        if (n == 1) return static_cast<T*>(pool_->allocate());
-        return static_cast<T*>(::operator new(n * sizeof(T)));
+        if (n == 0)
+        {
+            return nullptr;
+        }
+
+        if (n == 1)
+        {
+            return static_cast<T*>(pool_->get_element());
+        }
+
+        return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
     }
 
     void deallocate(T* p, std::size_t n) noexcept
     {
-        if (!p) return;
+        if (p == nullptr)
+        {
+            return;
+        }
+
         if (n == 1)
         {
-            pool_->deallocate(p);
+            pool_->free_element(p);
         }
         else
         {
-            ::operator delete(p);
+            ::operator delete(p, std::align_val_t{alignof(T)});
         }
     }
 
