@@ -1,32 +1,41 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
-#include <utility>
 
 #include "hasher.h"
+#include "pool_allocator.h"
 #include "seq.h"
 
+namespace fs = std::filesystem;
+
+template <typename Allocator = PoolAllocator<char>>
 class FileReader
 {
 public:
-    FileReader(
-        std::filesystem::path path,
-        std::uintmax_t file_size,
-        std::size_t block_size,
-        hasher::hash_function hasher
-    )
-        : path_(std::move(path))
-        , file_size_(file_size)
-        , block_size_(block_size)
-        , total_blocks_((file_size_ + block_size_ - 1) / block_size_)
-        , hasher_(std::move(hasher))
-    {}
+    using CharAlloc = typename std::allocator_traits<Allocator>::template rebind_alloc<char>;
+    using StringAlloc = typename std::allocator_traits<Allocator>::template rebind_alloc<std::string>;
+    using CharVector = Seq<char, CharAlloc>;
+    using StringVector = Seq<std::string, StringAlloc>;
 
-    const std::filesystem::path& path() const noexcept
+    FileReader(fs::path path, std::uintmax_t size, std::size_t block_size, hasher::hash_function hasher)
+        : path_(std::move(path)),
+          file_size_(size),
+          block_size_(block_size),
+          hasher_(std::move(hasher))
+    {
+        total_blocks_ = (file_size_ + block_size_ - 1) / block_size_;
+    }
+
+    FileReader(const FileReader&) = delete;
+    FileReader& operator=(const FileReader&) = delete;
+    FileReader(FileReader&&) = default;
+    FileReader& operator=(FileReader&&) = default;
+
+    const fs::path& path() const noexcept
     {
         return path_;
     }
@@ -48,35 +57,28 @@ public:
             stream_.open(path_, std::ios::binary);
         }
 
-        MyVector<char> buffer(block_size_, '\0');
-        if (stream_.good())
+        CharVector buffer(block_size_, '\0');
+        while (cached_hashes_.size() <= block_index)
         {
+            std::fill(buffer.begin(), buffer.end(), '\0');
             stream_.read(buffer.data(), static_cast<std::streamsize>(block_size_));
+            cached_hashes_.push_back(hasher_(buffer.data(), block_size_));
         }
 
-        cached_hashes_.push_back(hasher_(buffer.data(), block_size_));
-
-        if (cached_hashes_.size() == total_blocks_ && stream_.is_open())
+        if (cached_hashes_.size() == total_blocks_)
         {
             stream_.close();
         }
 
-        return cached_hashes_.back();
+        return cached_hashes_[block_index];
     }
 
-    FileReader(const FileReader&) = delete;
-    FileReader& operator=(const FileReader&) = delete;
-
-    FileReader(FileReader&&) = default;
-    FileReader& operator=(FileReader&&) = default;
-
 private:
-    std::filesystem::path path_;
+    fs::path path_;
     std::uintmax_t file_size_;
     std::size_t block_size_;
     std::size_t total_blocks_;
     hasher::hash_function hasher_;
-
     std::ifstream stream_;
-    MyVector<std::string> cached_hashes_;
+    StringVector cached_hashes_;
 };

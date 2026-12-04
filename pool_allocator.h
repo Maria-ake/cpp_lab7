@@ -17,25 +17,28 @@ class PoolAllocator
 {
     struct Pool
     {
+        std::size_t elem_size;
         std::size_t alignment;
         std::size_t slot_size;
         std::size_t header_size;
+
         void* chunks_head = nullptr;
         void** free_list_head = nullptr;
 
-        Pool(std::size_t elem_size, std::size_t elem_align)
+        char* arena_ptr = nullptr;
+        std::size_t arena_remaining = 0;
+
+        Pool(std::size_t element_size, std::size_t element_align)
+            : elem_size(element_size)
         {
-            // Выравнивание должно быть степенью двойки и не меньше alignof(void*)
-            alignment = std::max(elem_align, alignof(void*));
+            alignment = std::max(element_align, alignof(void*));
             assert((alignment & (alignment - 1)) == 0);
 
-            // Размер ячейки не может быть меньше sizeof(void*) и должен быть кратен alignment
-            std::size_t raw_size = std::max(elem_size, sizeof(void*));
+            std::size_t raw_size = std::max(element_size, sizeof(void*));
             slot_size = (raw_size + alignment - 1) & ~(alignment - 1);
             assert(slot_size >= sizeof(void*));
             assert(slot_size % alignment == 0);
 
-            // Заголовок чанка хранит указатель на предыдущий чанк и выровнен по alignment
             header_size = (sizeof(void*) + alignment - 1) & ~(alignment - 1);
         }
 
@@ -50,20 +53,28 @@ class PoolAllocator
             }
             chunks_head = nullptr;
             free_list_head = nullptr;
+            arena_ptr = nullptr;
+            arena_remaining = 0;
         }
 
-        void allocate_chunk()
+        char* allocate_raw_chunk(std::size_t payload_bytes)
         {
-            std::size_t total_bytes = header_size + BlockSize * slot_size;
+            std::size_t total_bytes = header_size + payload_bytes;
             void* chunk = ::operator new(total_bytes, std::align_val_t{alignment});
 
-            // Привязываем новый чанк к списку чанков для последующего освобождения
             *static_cast<void**>(chunk) = chunks_head;
             chunks_head = chunk;
 
-            // Нарезаем область после заголовка в интрузивный список свободных ячеек
-            std::uintptr_t start_addr = reinterpret_cast<std::uintptr_t>(chunk) + header_size;
-            std::uintptr_t end_addr = start_addr + BlockSize * slot_size;
+            return reinterpret_cast<char*>(chunk) + header_size;
+        }
+
+        void allocate_slot_chunk()
+        {
+            std::size_t payload_bytes = BlockSize * slot_size;
+            char* payload = allocate_raw_chunk(payload_bytes);
+
+            std::uintptr_t start_addr = reinterpret_cast<std::uintptr_t>(payload);
+            std::uintptr_t end_addr = start_addr + payload_bytes;
 
             for (std::size_t i = 0; i < BlockSize; ++i)
             {
@@ -88,11 +99,29 @@ class PoolAllocator
         {
             if (free_list_head == nullptr)
             {
-                allocate_chunk();
+                allocate_slot_chunk();
             }
 
             void* block = reinterpret_cast<void*>(free_list_head);
             free_list_head = static_cast<void**>(*free_list_head);
+            return block;
+        }
+
+        void* get_elements(std::size_t n)
+        {
+            std::size_t raw_bytes = n * elem_size;
+            std::size_t bytes = (raw_bytes + alignment - 1) & ~(alignment - 1);
+
+            if (arena_remaining < bytes)
+            {
+                std::size_t chunk_payload = std::max(BlockSize * slot_size, bytes);
+                arena_ptr = allocate_raw_chunk(chunk_payload);
+                arena_remaining = chunk_payload;
+            }
+
+            void* block = arena_ptr;
+            arena_ptr += bytes;
+            arena_remaining -= bytes;
             return block;
         }
 
@@ -150,7 +179,7 @@ public:
             return static_cast<T*>(pool_->get_element());
         }
 
-        return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{alignof(T)}));
+        return static_cast<T*>(pool_->get_elements(n));
     }
 
     void deallocate(T* p, std::size_t n) noexcept
@@ -163,10 +192,6 @@ public:
         if (n == 1)
         {
             pool_->free_element(p);
-        }
-        else
-        {
-            ::operator delete(p, std::align_val_t{alignof(T)});
         }
     }
 
@@ -202,5 +227,4 @@ using MyUnorderedSet = std::unordered_set<
     K,
     std::hash<K>,
     std::equal_to<K>,
-    PoolAllocator<K, BlockSize>
->;
+    PoolAllocator<K, BlockSize>>;

@@ -18,14 +18,15 @@ namespace hasher
     inline std::string md5hash(const char* data, std::size_t size)
     {
         boost::uuids::detail::md5 hash;
-        boost::uuids::detail::md5::digest_type digest;
         hash.process_bytes(data, size);
+
+        boost::uuids::detail::md5::digest_type digest;
         hash.get_digest(digest);
 
-        std::string res;
-        res.reserve(32);
-        boost::algorithm::hex_lower(digest, std::back_inserter(res));
-        return res;
+        const auto* char_digest = reinterpret_cast<const char*>(&digest);
+        std::string result;
+        boost::algorithm::hex_lower(char_digest, char_digest + sizeof(digest), std::back_inserter(result));
+        return result;
     }
 
     inline std::string crc32hash(const char* data, std::size_t size)
